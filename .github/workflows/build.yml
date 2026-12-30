@@ -1,0 +1,142 @@
+name: NanoPC-T6 firmware
+run-name: ${{ inputs.mode }} · ${{ inputs.profile }} · ${{ inputs.source }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check the configuration or compile firmware
+        type: choice
+        options: [check, build]
+        default: check
+        required: true
+      source:
+        description: OpenWrt branch (main or rockchip/nanopc-t6-lts) or full commit SHA
+        type: string
+        default: main
+        required: true
+      profile:
+        description: Rockchip ARMv8 device
+        type: choice
+        options: [friendlyarm_nanopc-t6, friendlyarm_nanopc-t6-lts]
+        default: friendlyarm_nanopc-t6
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.mode == 'check' && 20 || 330 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE: ${{ inputs.source }}
+      PROFILE: ${{ inputs.profile }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Resolve the OpenWrt source and verify the device
+        run: |
+          set -euo pipefail
+          [[ "$MODE" == check || "$MODE" == build ]]
+          [[ "$PROFILE" == friendlyarm_nanopc-t6 || "$PROFILE" == friendlyarm_nanopc-t6-lts ]]
+          case "$SOURCE" in
+            main|rockchip/nanopc-t6-lts) ref="refs/remotes/origin/$SOURCE" ;;
+            *)
+              if [[ ! "$SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::Use main, rockchip/nanopc-t6-lts or a full lowercase commit SHA."
+                exit 1
+              fi
+              ref="$SOURCE" ;;
+          esac
+          mkdir out
+          git clone --filter=blob:none --no-tags --no-checkout https://github.com/uncompensated/openwrt.git source
+          cd source
+          if ! sha=$(git rev-parse --verify --quiet "$ref^{commit}"); then
+            echo "::error::The selected revision is unavailable. Push your branch to uncompensated/openwrt first."
+            exit 1
+          fi
+          git branch -r --contains "$sha" --format='%(refname:short)' > "$RUNNER_TEMP/branches"
+          if ! grep -Eq '^origin/(main|rockchip/nanopc-t6-lts)$' "$RUNNER_TEMP/branches"; then
+            echo "::error::Choose a commit on main or rockchip/nanopc-t6-lts."
+            exit 1
+          fi
+          git checkout --detach "$sha"
+          {
+            echo "OpenWrt commit $sha"
+            echo "Builder commit $GITHUB_SHA"
+            echo "Profile rockchip/armv8/$PROFILE"
+            echo "Mode $MODE"
+            echo "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } | tee ../out/source.txt
+          echo "OpenWrt [`$sha`](https://github.com/uncompensated/openwrt/commit/$sha) · `$PROFILE` · `$MODE`" >> "$GITHUB_STEP_SUMMARY"
+          if ! grep -Fxq "TARGET_DEVICES += $PROFILE" target/linux/rockchip/image/armv8.mk; then
+            echo "::error::This revision does not declare $PROFILE. Select a revision with the requested profile."
+            exit 1
+          fi
+
+      - name: Install build dependencies on the runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison clang flex gawk \
+            gettext git libelf-dev libncurses-dev libssl-dev llvm python3-pyelftools \
+            python3-setuptools python3-venv rsync subversion swig time unzip wget zlib1g-dev zstd
+          df -h .
+
+      - name: Configure and verify the selected profile
+        working-directory: source
+        run: |
+          set -euo pipefail
+          device="CONFIG_TARGET_rockchip_armv8_DEVICE_${PROFILE}=y"
+          printf '%s\n' CONFIG_DEVEL=y CONFIG_BPF_TOOLCHAIN_HOST=y \
+            CONFIG_TARGET_rockchip=y CONFIG_TARGET_rockchip_armv8=y "$device" > .config
+          make defconfig 2>&1 | tee ../out/defconfig.log
+          cp .config ../out/openwrt.config
+          grep -Fx "$device" .config || { echo "::error::OpenWrt did not select the requested device."; exit 1; }
+          ./scripts/diffconfig.sh > ../out/diffconfig.txt
+          echo "Verified `$device`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build firmware
+        if: inputs.mode == 'build'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" BUILD_LOG=1 2>&1 | tee ../out/build.log
+
+      - name: Verify and collect images
+        if: inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          cd source/bin/targets/rockchip/armv8
+          shopt -s nullglob
+          images=( *-"$PROFILE"-*-sysupgrade.img.gz )
+          if (( ${#images[@]} == 0 )); then
+            echo "::error::No sysupgrade image for $PROFILE."
+            exit 1
+          fi
+          dest="$GITHUB_WORKSPACE/out"
+          for image in "${images[@]}"; do
+            awk -v file="$image" '{sub(/^\*?(\.\/)?/, "", $2); if ($2 == file) print $1 "  " file}' sha256sums | sha256sum -c -
+            "$GITHUB_WORKSPACE/source/staging_dir/host/bin/fwtool" -i "$dest/$image.json" "$image"
+            jq -e --arg id "${PROFILE/_/,}" \
+              '.version.target == "rockchip/armv8" and (.supported_devices | index($id) != null)' \
+              "$dest/$image.json"
+          done
+          cp "${images[@]}" "$dest/"
+          for file in profiles.json version.buildinfo config.buildinfo feeds.buildinfo *.manifest; do
+            if [[ -f "$file" ]]; then cp "$file" "$dest/"; fi
+          done
+          cd "$dest"
+          sha256sum -- *.img.gz | tee SHA256SUMS
+          echo "Verified ${#images[@]} firmware image(s). See the run artifact for checksums." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save configuration, logs and any verified images
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.mode }}-${{ inputs.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
