@@ -71,7 +71,8 @@ jobs:
             echo "Mode $MODE"
             echo "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } | tee ../out/source.txt
-          echo "OpenWrt [`$sha`](https://github.com/uncompensated/openwrt/commit/$sha) · `$PROFILE` · `$MODE`" >> "$GITHUB_STEP_SUMMARY"
+          printf 'OpenWrt [`%s`](https://github.com/uncompensated/openwrt/commit/%s) · `%s` · `%s`\n' \
+            "$sha" "$sha" "$PROFILE" "$MODE" >> "$GITHUB_STEP_SUMMARY"
           if ! grep -Fxq "TARGET_DEVICES += $PROFILE" target/linux/rockchip/image/armv8.mk; then
             echo "::error::This revision does not declare $PROFILE. Select a revision with the requested profile."
             exit 1
@@ -96,7 +97,7 @@ jobs:
           cp .config ../out/openwrt.config
           grep -Fx "$device" .config || { echo "::error::OpenWrt did not select the requested device."; exit 1; }
           ./scripts/diffconfig.sh > ../out/diffconfig.txt
-          echo "Verified `$device`" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Verified `%s`\n' "$device" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build firmware
         if: inputs.mode == 'build'
