@@ -8,7 +8,7 @@ pull requests do not start builds here.
 ## Start a run
 
 1. Open **Actions → NanoPC-T6 firmware → Run workflow**.
-2. Leave **Use workflow from** set to `main`. This selects the builder code.
+2. Select `nanopc-t6-lts-submit` under **Use workflow from** for submission builds.
 3. Choose the OpenWrt source and device separately. The runner can only see
    commits already on GitHub.
 4. Choose **check** to generate and verify the configuration or **build** to
@@ -18,10 +18,11 @@ pull requests do not start builds here.
 | --- | --- | --- |
 | Original T6 baseline | `main` | `friendlyarm_nanopc-t6` |
 | LTS development | `rockchip/nanopc-t6-lts` | `friendlyarm_nanopc-t6-lts` |
+| LTS submission | `rockchip/nanopc-t6-lts-submit` | `friendlyarm_nanopc-t6-lts` |
 | Regression check on the development branch | `rockchip/nanopc-t6-lts` | `friendlyarm_nanopc-t6` |
 
 For a repeatable source selection, replace the branch with a full lowercase
-commit SHA reachable from either branch. The LTS build requires a revision
+commit SHA reachable from one of these branches. The LTS build requires a revision
 that defines that profile. The initial baseline is
 `396cb9911d3bb5602696c0963861c1ebc3672c72`.
 
@@ -33,8 +34,8 @@ The first one requests a configuration check only. Change `mode=check` to
 
 ```bash
 repo=uncompensated/openwrt-builder
-gh workflow run build.yml --repo "$repo" --ref main \
-  -f mode=check -f source=main -f profile=friendlyarm_nanopc-t6
+gh workflow run build.yml --repo "$repo" --ref nanopc-t6-lts-submit \
+  -f mode=check -f source=rockchip/nanopc-t6-lts-submit -f profile=friendlyarm_nanopc-t6-lts
 gh run list --repo "$repo" --workflow build.yml --limit 5
 ```
 

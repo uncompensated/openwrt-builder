@@ -11,7 +11,7 @@ on:
         default: check
         required: true
       source:
-        description: OpenWrt branch (main or rockchip/nanopc-t6-lts) or full commit SHA
+        description: OpenWrt branch (main, rockchip/nanopc-t6-lts or rockchip/nanopc-t6-lts-submit) or full commit SHA
         type: string
         default: main
         required: true
@@ -43,10 +43,10 @@ jobs:
           [[ "$MODE" == check || "$MODE" == build ]]
           [[ "$PROFILE" == friendlyarm_nanopc-t6 || "$PROFILE" == friendlyarm_nanopc-t6-lts ]]
           case "$SOURCE" in
-            main|rockchip/nanopc-t6-lts) ref="refs/remotes/origin/$SOURCE" ;;
+            main|rockchip/nanopc-t6-lts|rockchip/nanopc-t6-lts-submit) ref="refs/remotes/origin/$SOURCE" ;;
             *)
               if [[ ! "$SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
-                echo "::error::Use main, rockchip/nanopc-t6-lts or a full lowercase commit SHA."
+                echo "::error::Use main, rockchip/nanopc-t6-lts, rockchip/nanopc-t6-lts-submit or a full lowercase commit SHA."
                 exit 1
               fi
               ref="$SOURCE" ;;
@@ -59,8 +59,8 @@ jobs:
             exit 1
           fi
           git branch -r --contains "$sha" --format='%(refname:short)' > "$RUNNER_TEMP/branches"
-          if ! grep -Eq '^origin/(main|rockchip/nanopc-t6-lts)$' "$RUNNER_TEMP/branches"; then
-            echo "::error::Choose a commit on main or rockchip/nanopc-t6-lts."
+          if ! grep -Eq '^origin/(main|rockchip/nanopc-t6-lts|rockchip/nanopc-t6-lts-submit)$' "$RUNNER_TEMP/branches"; then
+            echo "::error::Choose a commit on main, rockchip/nanopc-t6-lts or rockchip/nanopc-t6-lts-submit."
             exit 1
           fi
           git checkout --detach "$sha"
