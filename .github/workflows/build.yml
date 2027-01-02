@@ -5,21 +5,21 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Check the configuration or compile firmware
+        description: Check the release ABI or also build firmware
         type: choice
         options: [check, build]
         default: check
         required: true
       source:
-        description: OpenWrt branch (main, rockchip/nanopc-t6-lts or rockchip/nanopc-t6-lts-submit) or full commit SHA
+        description: Full commit on rockchip/nanopc-t6-lts-25.12.7-r8169
         type: string
-        default: main
+        default: 5985bdc20b17aba7ce2662810e875d5fbc0de9b9
         required: true
       profile:
         description: Rockchip ARMv8 device
         type: choice
-        options: [friendlyarm_nanopc-t6, friendlyarm_nanopc-t6-lts]
-        default: friendlyarm_nanopc-t6
+        options: [friendlyarm_nanopc-t6-lts]
+        default: friendlyarm_nanopc-t6-lts
         required: true
 
 permissions:
@@ -36,47 +36,33 @@ jobs:
       SOURCE: ${{ inputs.source }}
       PROFILE: ${{ inputs.profile }}
       MODE: ${{ inputs.mode }}
+      RELEASE: 25.12.7
+      BASE: 9b2171e9c4934faed2e074f9075c26686b55b505
+      EXPECTED_KERNEL_ABI: 4efc194b1e2204eb1f0d7a0bab8995dc
     steps:
-      - name: Resolve the OpenWrt source and verify the device
+      - name: Verify release ancestry and package manifest
         run: |
           set -euo pipefail
           [[ "$MODE" == check || "$MODE" == build ]]
-          [[ "$PROFILE" == friendlyarm_nanopc-t6 || "$PROFILE" == friendlyarm_nanopc-t6-lts ]]
-          case "$SOURCE" in
-            main|rockchip/nanopc-t6-lts|rockchip/nanopc-t6-lts-submit) ref="refs/remotes/origin/$SOURCE" ;;
-            *)
-              if [[ ! "$SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
-                echo "::error::Use main, rockchip/nanopc-t6-lts, rockchip/nanopc-t6-lts-submit or a full lowercase commit SHA."
-                exit 1
-              fi
-              ref="$SOURCE" ;;
-          esac
+          [[ "$PROFILE" == friendlyarm_nanopc-t6-lts && "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
           mkdir out
-          git clone --filter=blob:none --no-tags --no-checkout https://github.com/uncompensated/openwrt.git source
-          cd source
-          if ! sha=$(git rev-parse --verify --quiet "$ref^{commit}"); then
-            echo "::error::The selected revision is unavailable. Push your branch to uncompensated/openwrt first."
-            exit 1
-          fi
-          git branch -r --contains "$sha" --format='%(refname:short)' > "$RUNNER_TEMP/branches"
-          if ! grep -Eq '^origin/(main|rockchip/nanopc-t6-lts|rockchip/nanopc-t6-lts-submit)$' "$RUNNER_TEMP/branches"; then
-            echo "::error::Choose a commit on main, rockchip/nanopc-t6-lts or rockchip/nanopc-t6-lts-submit."
-            exit 1
-          fi
-          git checkout --detach "$sha"
+          git clone --single-branch --branch "rockchip/nanopc-t6-lts-$RELEASE-r8169" --depth=32 \
+            --no-tags https://github.com/uncompensated/openwrt.git source
+          git -C source merge-base --is-ancestor "$BASE" "$SOURCE"
+          git -C source merge-base --is-ancestor "$SOURCE" HEAD
+          git -C source checkout --detach "$SOURCE"
           {
-            echo "OpenWrt commit $sha"
+            echo "OpenWrt commit $SOURCE"
+            echo "Base v$RELEASE $BASE"
             echo "Builder commit $GITHUB_SHA"
             echo "Profile rockchip/armv8/$PROFILE"
             echo "Mode $MODE"
             echo "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          } | tee ../out/source.txt
-          printf 'OpenWrt [`%s`](https://github.com/uncompensated/openwrt/commit/%s) · `%s` · `%s`\n' \
-            "$sha" "$sha" "$PROFILE" "$MODE" >> "$GITHUB_STEP_SUMMARY"
-          if ! grep -Fxq "TARGET_DEVICES += $PROFILE" target/linux/rockchip/image/armv8.mk; then
-            echo "::error::This revision does not declare $PROFILE. Select a revision with the requested profile."
-            exit 1
-          fi
+          } | tee out/source.txt
+          url="https://downloads.openwrt.org/releases/$RELEASE/targets/rockchip/armv8"
+          curl -fsSL --retry 4 "$url/openwrt-$RELEASE-rockchip-armv8.manifest" -o out/reference.manifest
+          grep -Fx "kernel - 6.12.122~$EXPECTED_KERNEL_ABI-r1" out/reference.manifest
+          grep -Fx "TARGET_DEVICES += $PROFILE" source/target/linux/rockchip/image/armv8.mk
 
       - name: Install build dependencies on the runner
         run: |
@@ -86,18 +72,72 @@ jobs:
             python3-setuptools python3-venv rsync subversion swig time unzip wget zlib1g-dev zstd
           df -h .
 
-      - name: Configure and verify the selected profile
+      - name: Install release feeds at the commits pinned by the tag
+        working-directory: source
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$BASE" HEAD -- feeds.conf.default
+          sed -E 's#https://git.openwrt.org/(feed|project)/#https://github.com/openwrt/#' feeds.conf.default > feeds.conf
+          ./scripts/feeds update -a
+          while read -r type feed url; do
+            [[ "$type" == src-git && "$(git -C "feeds/$feed" rev-parse HEAD)" == "${url##*^}" ]]
+          done < feeds.conf
+          ./scripts/feeds install -a
+
+      - name: Select LTS firmware, release modules and WireGuard
         working-directory: source
         run: |
           set -euo pipefail
           device="CONFIG_TARGET_rockchip_armv8_DEVICE_${PROFILE}=y"
-          printf '%s\n' CONFIG_DEVEL=y CONFIG_BPF_TOOLCHAIN_HOST=y \
-            CONFIG_TARGET_rockchip=y CONFIG_TARGET_rockchip_armv8=y "$device" > .config
+          cat > .config <<CONFIG
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          $device
+          CONFIG_DEVEL=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_BUILDBOT=y
+          CONFIG_ALL_KMODS=y
+          # CONFIG_ALL_NONSHARED is not set
+          CONFIG_KERNEL_BUILD_DOMAIN="buildhost"
+          CONFIG_KERNEL_BUILD_USER="builder"
+          # CONFIG_KERNEL_KALLSYMS is not set
+          CONFIG_VERSIONOPT=y
+          CONFIG_VERSION_FILENAMES=y
+          CONFIG_VERSION_REPO="https://downloads.openwrt.org/releases/$RELEASE"
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG
           make defconfig 2>&1 | tee ../out/defconfig.log
           cp .config ../out/openwrt.config
-          grep -Fx "$device" .config || { echo "::error::OpenWrt did not select the requested device."; exit 1; }
           ./scripts/diffconfig.sh > ../out/diffconfig.txt
-          printf 'Verified `%s`\n' "$device" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx "$device" .config
+          for option in BUILDBOT ALL_KMODS USE_APK PER_FEED_REPO FEED_packages FEED_luci; do
+            grep -Fx "CONFIG_$option=y" .config
+          done
+          for pkg in kmod-r8169 kmod-wireguard wireguard-tools openwrt-keyring; do
+            grep -Fx "CONFIG_PACKAGE_$pkg=y" .config
+          done
+
+      - name: Check kernel configuration against the release before compilation
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # Mirror Kernel/Configure/Default in include/kernel-defaults.mk.
+          # Verify the actual packaged kernel independently after make.
+          {
+            scripts/kconfig.pl + target/linux/generic/config-6.12 target/linux/rockchip/armv8/config-6.12
+            awk '/^(#[[:space:]]+)?CONFIG_KERNEL/{sub("CONFIG_KERNEL_","CONFIG_");print}' .config
+            echo '# CONFIG_KALLSYMS_EXTRA_PASS is not set'
+            echo '# CONFIG_KALLSYMS_ALL is not set'
+            echo 'CONFIG_KALLSYMS_UNCOMPRESSED=y'
+          } > ../out/kernel.target
+          scripts/package-metadata.pl kconfig tmp/.packageinfo .config 6.12 > ../out/kernel.override
+          scripts/kconfig.pl 'm+' '+' ../out/kernel.target /dev/null ../out/kernel.override \
+            | grep -v INITRAMFS > ../out/kernel.config
+          actual=$(grep '=[ym]' ../out/kernel.config | LC_ALL=C sort | md5sum | cut -d' ' -f1)
+          echo "Expected $EXPECTED_KERNEL_ABI, computed $actual"
+          [[ "$actual" == "$EXPECTED_KERNEL_ABI" ]]
+          echo "Kernel configuration matches Rockchip ARMv8 $RELEASE ($EXPECTED_KERNEL_ABI)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build firmware
         if: inputs.mode == 'build'
@@ -106,34 +146,43 @@ jobs:
           set -euo pipefail
           make -j"$(nproc)" BUILD_LOG=1 2>&1 | tee ../out/build.log
 
-      - name: Verify and collect images
+      - name: Preserve OpenWrt failure logs
+        if: failure() && inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          [[ -d source/logs ]] || exit 0
+          cd source
+          tar -czf ../out/openwrt-logs.tar.gz logs
+
+      - name: Verify and collect both LTS images
         if: inputs.mode == 'build'
         run: |
           set -euo pipefail
-          cd source/bin/targets/rockchip/armv8
-          shopt -s nullglob
-          images=( *-"$PROFILE"-*-sysupgrade.img.gz )
-          if (( ${#images[@]} == 0 )); then
-            echo "::error::No sysupgrade image for $PROFILE."
-            exit 1
-          fi
           dest="$GITHUB_WORKSPACE/out"
-          for image in "${images[@]}"; do
+          cd source/bin/targets/rockchip/armv8
+          prefix="openwrt-$RELEASE-rockchip-armv8-$PROFILE"
+          manifest="$prefix.manifest"
+          grep -Fx "kernel - 6.12.122~$EXPECTED_KERNEL_ABI-r1" "$manifest"
+          for pkg in kmod-r8169 kmod-wireguard wireguard-tools openwrt-keyring; do
+            grep "^$pkg - " "$manifest"
+          done
+          for fs in squashfs ext4; do
+            image="$prefix-$fs-sysupgrade.img.gz"
             awk -v file="$image" '{sub(/^\*?(\.\/)?/, "", $2); if ($2 == file) print $1 "  " file}' sha256sums | sha256sum -c -
             "$GITHUB_WORKSPACE/source/staging_dir/host/bin/fwtool" -i "$dest/$image.json" "$image"
-            jq -e --arg id "${PROFILE/_/,}" \
-              '.version.target == "rockchip/armv8" and (.supported_devices | index($id) != null)' \
+            jq -e --arg id "${PROFILE/_/,}" --arg version "$RELEASE" \
+              '.version.target == "rockchip/armv8" and .version.version == $version and (.supported_devices | index($id) != null)' \
               "$dest/$image.json"
           done
-          cp "${images[@]}" "$dest/"
-          for file in profiles.json version.buildinfo config.buildinfo feeds.buildinfo *.manifest; do
+          cp "$prefix"-*-sysupgrade.img.gz "$manifest" "$dest/"
+          for file in profiles.json version.buildinfo config.buildinfo feeds.buildinfo; do
             if [[ -f "$file" ]]; then cp "$file" "$dest/"; fi
           done
           cd "$dest"
           sha256sum -- *.img.gz | tee SHA256SUMS
-          echo "Verified ${#images[@]} firmware image(s). See the run artifact for checksums." >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified both LTS image checksums, device metadata, release kernel ABI and WireGuard packages." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Save configuration, logs and any verified images
+      - name: Save configuration, logs and verified images
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
